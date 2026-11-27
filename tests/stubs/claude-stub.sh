@@ -17,6 +17,20 @@
 #                           Ctrl-C, a closed window, or a crash; spec 14.4 says
 #                           detection must still work.
 
+#   CLAUDECM_STUB_ARGV      file to append each call's arguments to, one per
+#                           line, then a '--- end of launch ---' line.
+#   CLAUDECM_STUB_STOP_PID  for `claude stop <id>`: the stand-in background
+#                           worker to end, so a test can prove ClaudeCM stopped
+#                           the owner before it tried to resume.
+
+if [[ -n "${CLAUDECM_STUB_ARGV:-}" ]]; then
+    { for a in "$@"; do printf '%s\n' "$a"; done; printf '%s\n' '--- end of launch ---'; } >> "$CLAUDECM_STUB_ARGV"
+fi
+if [[ "${1:-}" == "stop" ]]; then
+    [[ -n "${CLAUDECM_STUB_STOP_PID:-}" ]] && kill "$CLAUDECM_STUB_STOP_PID" 2>/dev/null
+    exit 0
+fi
+
 projdir="${CLAUDECM_STUB_PROJDIR:-}"
 guid="${CLAUDECM_STUB_GUID:-none}"
 code="${CLAUDECM_STUB_EXIT:-0}"

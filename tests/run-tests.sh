@@ -459,6 +459,69 @@ t_fork_followed_and_predecessor_filed() {
         "spec 11.6.1 step 4: the predecessor must be filed away or it becomes a spurious orphan"
 }
 
+_bg_manifest() {  # pid guid kind
+    mkdir -p "$HOME/.claude/sessions"
+    printf '{"pid":%s,"sessionId":"%s","kind":"%s","jobId":"%s"}\n' "$1" "$2" "$3" "${2:0:8}" \
+        > "$HOME/.claude/sessions/$1.json"
+}
+
+t_bg_owner_found_and_nothing_else() {
+    command -v node >/dev/null 2>&1 || { echo "           node is required here" >&2; return 90; }
+    local bg="abababab-1111-1111-1111-111111111111" ia="cdcdcdcd-2222-2222-2222-222222222222" dead="efefefef-3333-3333-3333-333333333333"
+    sleep 120 & local live=$!
+    _bg_manifest "$live" "$bg" bg
+    printf '{"pid":%s,"sessionId":"%s","kind":"interactive"}\n' "$live" "$ia" > "$HOME/.claude/sessions/ia.json"
+    _bg_manifest 999999 "$dead" bg
+    local ok=0
+    __cm_get_background_owner "$bg" && [[ "$__cm_bg_pid" == "$live" && "$__cm_bg_short" == "abababab" ]] && ok=1
+    local ia_hit=0 dead_hit=0
+    __cm_get_background_owner "$ia" && ia_hit=1
+    __cm_get_background_owner "$dead" && dead_hit=1
+    kill "$live" 2>/dev/null
+    assert_eq "1" "$ok" "a live background session holding the guid must be found, with its job id" || return 90
+    assert_eq "0" "$ia_hit" "an interactive session is not a background owner" || return 90
+    assert_eq "0" "$dead_hit" "a background worker that has died owns nothing"
+}
+
+t_bg_owner_stopped_then_resumed() {
+    _use_claude_stub || return 90
+    command -v node >/dev/null 2>&1 || { echo "           node is required here" >&2; return 90; }
+    local pd; pd=$(_mk_project bgproj)
+    local g="0b0b0b0b-4444-4444-4444-444444444444"
+    printf '{}\n' > "$pd/$g.jsonl"
+    printf '%s|%s|Held Session|900\n' "$g" "$HOME/bgproj" > "$__cm_sessions_file"
+    sleep 120 & local worker=$!
+    _bg_manifest "$worker" "$g" bg
+    local argv="$HOME/argv.txt"; rm -f "$argv"
+    export CLAUDECM_STUB_ARGV="$argv" CLAUDECM_STUB_STOP_PID="$worker" CLAUDECM_STUB_PROJDIR="$pd" CLAUDECM_STUB_GUID="none"
+    __cm_invoke_resume_with_fork_detection "$g" "$HOME/bgproj" "machine - Held Session" <<< '' >/dev/null 2>&1
+    unset CLAUDECM_STUB_ARGV CLAUDECM_STUB_STOP_PID CLAUDECM_STUB_PROJDIR CLAUDECM_STUB_GUID
+    kill "$worker" 2>/dev/null
+    assert_true "$([[ -f "$argv" ]] && echo 0 || echo 1)" "claude must have been called: first to stop the owner, then to resume" || return 90
+    assert_eq "stop" "$(head -1 "$argv")" "the first call must be claude stop" || return 90
+    assert_eq "1" "$(grep -cx -- '--resume' "$argv")" "and the resume must then be launched, once" || return 90
+    assert_eq "0" "${__cm_resume_exit:-}" "the resume succeeded once the owner had stopped"
+}
+
+t_bg_owner_declined_launches_nothing() {
+    _use_claude_stub || return 90
+    command -v node >/dev/null 2>&1 || { echo "           node is required here" >&2; return 90; }
+    local pd; pd=$(_mk_project bgkeep)
+    local g="0c0c0c0c-5555-5555-5555-555555555555"
+    printf '{}\n' > "$pd/$g.jsonl"
+    sleep 120 & local worker=$!
+    _bg_manifest "$worker" "$g" bg
+    local argv="$HOME/argv-keep.txt"; rm -f "$argv"
+    export CLAUDECM_STUB_ARGV="$argv" CLAUDECM_STUB_STOP_PID="$worker" CLAUDECM_STUB_PROJDIR="$pd" CLAUDECM_STUB_GUID="none"
+    __cm_invoke_resume_with_fork_detection "$g" "$HOME/bgkeep" "machine - Keep" <<< 'n' >/dev/null 2>&1
+    unset CLAUDECM_STUB_ARGV CLAUDECM_STUB_STOP_PID CLAUDECM_STUB_PROJDIR CLAUDECM_STUB_GUID
+    local alive=0; kill -0 "$worker" 2>/dev/null && alive=1
+    kill "$worker" 2>/dev/null
+    assert_true "$([[ ! -f "$argv" ]] && echo 0 || echo 1)" "a No must launch nothing" || return 90
+    assert_eq "1" "$alive" "and leave the background session running" || return 90
+    assert_eq "1" "${__cm_resume_exit:-}" "and tell the caller nothing was resumed"
+}
+
 t_adopt_orphan_repoints_and_archives() {
     local old="1a1a1a1a-1111-1111-1111-111111111111" new="2b2b2b2b-2222-2222-2222-222222222222"
     printf '%s|%s|Cape House|375220\n9f9f9f9f|C:/x|Other|5\n' "$old" "$HOME/adoptproj" > "$__cm_sessions_file"
@@ -778,6 +841,18 @@ test_case "do_trim swaps the GUID in sessions.txt and keeps the row" \
 test_case "post_exit writes sessions.txt before anything slow can kill the terminal" \
     "drop the durable write from __cm_do_post_exit, which is what the old ordering amounted to whenever the terminal died during the snapshot" \
     's|__cm_save_exit_state "\$guid"|:|' t_post_exit_writes_before_anything_slow
+
+test_case "get_background_owner finds a live background session and nothing else" \
+    "drop the kind check, so an ordinary interactive session is reported as a background owner" \
+    "s#&&m.kind==='bg'##" t_bg_owner_found_and_nothing_else
+
+test_case "a resume held by a background session stops it first, then resumes (spec 11.6.1)" \
+    "skip the claude stop call, so the background worker still holds the conversation" \
+    's#"\$claude_exe" stop "\$__cm_bg_short"#: stop#' t_bg_owner_stopped_then_resumed
+
+test_case "declining to stop a background session launches nothing" \
+    "ignore the answer, so a No still stops the background session and resumes" \
+    's#if \[\[ "\$stop_ans" == \[nN\] \]\]; then#if false; then#' t_bg_owner_declined_launches_nothing
 
 test_case "adopt_orphan_session repoints the row and archives what it replaced (spec 14.3)" \
     "skip archiving the replaced conversation, so it drops out of the list and becomes an orphan itself" \

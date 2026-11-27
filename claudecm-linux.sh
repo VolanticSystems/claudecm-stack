@@ -551,6 +551,7 @@ __cm_do_orphan_scan() {
         local dt; dt=$(date -d "@$(__cm_file_mtime_epoch "$f")" "+%Y-%m-%d %H:%M" 2>/dev/null \
                       || date -r "$(__cm_file_mtime_epoch "$f")" "+%Y-%m-%d %H:%M" 2>/dev/null)
         local name="(orphan)" marker="" sd=""
+        __cm_get_background_owner "$g" && name="(orphan, running as a background session)"
         for s in "${sessions[@]}"; do
             local sg sd2 sdesc
             IFS='|' read -r sg sd2 sdesc _ <<< "$s"
@@ -1533,6 +1534,37 @@ __cm_invoke_claude_launch() {
 }
 
 # ==================================================================
+# Get-BackgroundOwner (spec 11.6.1 step 2a)
+# ==================================================================
+# Claude Code's background sessions (claude --bg, or sending a running session
+# to the background) keep a live worker that owns the conversation, and
+# `claude --resume` of that guid fails until the worker is stopped (claude
+# --help: "claude --resume works once it is stopped"). Every live session
+# writes ~/.claude/sessions/<pid>.json; a background one says kind "bg".
+# Sets __cm_bg_pid and __cm_bg_short; returns 0 when an owner is running.
+__cm_get_background_owner() {
+    local guid="$1"; __cm_bg_pid=""; __cm_bg_short=""
+    local dir="$HOME/.claude/sessions"
+    [[ -n "$guid" && -d "$dir" ]] || return 1
+    local node; node=$(__cm_resolve_node) || return 1
+    local f hit pid short
+    for f in "$dir"/*.json; do
+        [[ -f "$f" ]] || continue
+        hit=$("$node" -e "
+try{const m=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8'));
+if(m.sessionId===process.argv[2]&&m.kind==='bg')process.stdout.write(String(m.pid)+' '+(m.jobId||process.argv[2].slice(0,8)));}catch(e){}" "$f" "$guid" 2>/dev/null)
+        [[ -n "$hit" ]] || continue
+        pid="${hit%% *}"; short="${hit#* }"
+        # kill -0 says "running" for our own processes; /proc covers a worker
+        # owned by another user, where kill -0 fails with EPERM.
+        if kill -0 "$pid" 2>/dev/null || [[ -d "/proc/$pid" ]]; then
+            __cm_bg_pid="$pid"; __cm_bg_short="$short"; return 0
+        fi
+    done
+    return 1
+}
+
+# ==================================================================
 # Invoke-ResumeWithForkDetection (spec 11.6.1)
 # ==================================================================
 # Sets: __cm_resume_exit, __cm_resume_effective_guid.
@@ -1546,6 +1578,27 @@ __cm_invoke_resume_with_fork_detection() {
         [[ -n "$bn" ]] && before_newest=$(basename "$bn" .jsonl)
     fi
     local claude_exe; claude_exe=$(__cm_resolve_claude) || return 1
+    # A conversation still held by a live background session cannot be
+    # resumed here until that session stops. Say so and offer to stop it
+    # (Cape House, 2026-11-27).
+    if __cm_get_background_owner "$original_guid"; then
+        __cm_blank
+        __cm_say "This conversation is running as a Claude Code background session (process $__cm_bg_pid)."
+        __cm_say "Claude will not open it here until that background session is stopped."
+        local stop_ans
+        printf '  Stop the background session (claude stop %s) and resume it here? [Y/n] ' "$__cm_bg_short"
+        read -r stop_ans
+        if [[ "$stop_ans" == [nN] ]]; then __cm_resume_exit=1; return 0; fi
+        "$claude_exe" stop "$__cm_bg_short"
+        local waited=0
+        while __cm_get_background_owner "$original_guid" && (( waited < 30 )); do
+            sleep 0.5; waited=$((waited + 1))
+        done
+        if __cm_get_background_owner "$original_guid"; then
+            __cm_say "The background session is still running, so it was not resumed here."
+            __cm_resume_exit=1; return 0
+        fi
+    fi
     "$claude_exe" --dangerously-skip-permissions --resume "$original_guid"
     __cm_resume_exit=$?
     if (( __cm_resume_exit == 0 )) && [[ -d "$pd" ]]; then
