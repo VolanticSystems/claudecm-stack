@@ -629,7 +629,7 @@ Inputs: `pick`, `sessions`.
 3. Run Do-OrphanScan. If user selected an orphan to resume:
    - Display name = `<machine> - <sel.Desc>`
    - Launch via the resume-with-fork-detection helper (Section 11.6.1) with `--resume <orphan-guid>`.
-   - On exit code 0, Do-PostExit with the EFFECTIVE guid returned by the helper.
+   - On exit code 0, first **adopt the pick** (Adopt-OrphanSession / `__cm_adopt_orphan_session`, args `sel.Guid` and the EFFECTIVE guid): if the effective guid has no row anywhere (main or archived) and differs from `sel.Guid`, swap `sel.Guid`'s row to the effective guid in place (dir and desc kept, tokens empty), and append the replaced conversation to the archived section as `<sel.Guid>|<dir>|<desc> (replaced <yyyy-MM-dd>)|<old tokens>`; print `  <desc> now opens the conversation you picked; the one it replaced is under archived.` If the effective guid already has a row, change nothing. Then Do-PostExit with the EFFECTIVE guid. Before 2026-11-27 this step was missing: Do-PostExit registered the pick as a SECOND row with a name prompt, and the replaced conversation became an orphan that raised the picker on every later launch. The same applies to the cwd-launch path (Section 12) when the picker returns a selection.
    - Restore directory, return.
 4. Run Resolve-ResumeOrRecover:
    - cancel → restore, return

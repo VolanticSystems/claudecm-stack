@@ -777,6 +777,82 @@ Test-Case -Name 'declining to stop a background session launches nothing' `
         Assert-Equal 1 $script:lastResumeExit 'and the caller must be told nothing was resumed'
     }
 
+# -----------------------------------------------------------------------------
+# Adopting a picked orphan (spec 14.3). Picking an unregistered transcript in
+# the orphan picker makes it the project's conversation. Before 2026-11-27
+# Do-PostExit registered it as a SECOND row and asked for a name, and the
+# conversation it replaced became an orphan that tripped the picker for ever.
+# -----------------------------------------------------------------------------
+
+Test-Case -Name 'Adopt-OrphanSession repoints the row and archives what it replaced' `
+    -Uses @('Parse-SessionLine','Get-Sessions','Get-ArchivedSessions','Acquire-SessionsLock','Release-SessionsLock',
+            'Write-SessionsAtomic','Save-Sessions','Save-ArchivedSessions','Adopt-OrphanSession') `
+    -Sabotage 'skip archiving the replaced conversation, so it drops out of the list and becomes an orphan itself' `
+    -Mutate @{ 'Adopt-OrphanSession' = @{
+        Find = 'Save-ArchivedSessions (@($archived) + @($replaced))'; Replace = '$null = $replaced' } } `
+    -Body {
+        $projDir = Join-Path $sandbox.Root 'adoptproj'
+        $old = '1a1a1a1a-1111-1111-1111-111111111111'; $new = '2b2b2b2b-2222-2222-2222-222222222222'
+        Set-Content $sessionsFile @("$old|$projDir|Cape House|375220", "9f9f9f9f-0000-0000-0000-000000000000|C:\x|Other|5") -Encoding UTF8
+        $null = (Adopt-OrphanSession $old $new 6>&1)
+        $main = Get-Sessions; $arch = Get-ArchivedSessions
+        Assert-Equal 2 @($main).Count 'no row may be added: the project keeps exactly one row'
+        $row = $main | Where-Object { $_.Desc -eq 'Cape House' }
+        Assert-Equal $new $row.Guid 'the project row must now open the picked conversation'
+        Assert-Equal $projDir $row.Dir 'and keep its directory'
+        Assert-Equal '' "$($row.Tokens)" 'the token count belonged to the old conversation and must be reset'
+        Assert-True (@($arch | Where-Object { $_.Guid -eq $old }).Count -eq 1) 'the replaced conversation must be kept, under archived'
+    }
+
+Test-Case -Name 'Adopt-OrphanSession leaves alone a pick that already has a row' `
+    -Uses @('Parse-SessionLine','Get-Sessions','Get-ArchivedSessions','Acquire-SessionsLock','Release-SessionsLock',
+            'Write-SessionsAtomic','Save-Sessions','Save-ArchivedSessions','Adopt-OrphanSession') `
+    -Sabotage 'drop the already-registered check, so a transcript registered under another directory is duplicated into this row' `
+    -Mutate @{ 'Adopt-OrphanSession' = @{
+        Find = 'if (@($sessions) + @($archived) | Where-Object { $_.Guid -eq $liveGuid }) { return }'; Replace = '' } } `
+    -Body {
+        $a = '3c3c3c3c-3333-3333-3333-333333333333'; $b = '4d4d4d4d-4444-4444-4444-444444444444'
+        $rows = @("$a|C:\p1|Here|1", "$b|C:\p2|Elsewhere|2")
+        Set-Content $sessionsFile $rows -Encoding UTF8
+        $null = (Adopt-OrphanSession $a $b 6>&1)
+        $after = @(Get-Content $sessionsFile | Where-Object { $_.Trim() -ne '' })
+        Assert-Equal ($rows -join "`n") ($after -join "`n") 'a transcript with its own row is not an orphan: nothing may change'
+    }
+
+Test-Case -Name 'picking an orphan in Do-Resume adopts it instead of adding a second row (spec 14.3)' `
+    -Uses @('Get-ProjectKey','Format-Tokens','Format-Size','Format-DateShort','Parse-SessionLine','Get-Sessions','Get-ArchivedSessions','Acquire-SessionsLock','Release-SessionsLock','Write-SessionsAtomic','Save-Sessions','Save-ArchivedSessions','Sync-SessionIndex','Get-SessionInfo','Get-SessionDisplayName','Move-SessionToTop','Get-BackgroundOwner','Do-OrphanScan','Test-CleanExitTail','Get-PermissionArgs','Invoke-ResumeWithForkDetection','Adopt-OrphanSession','Save-ExitState','Resolve-ResumeOrRecover','Do-Resume') `
+    -Sabotage 'remove the adoption call, which is how it behaved until 2026-11-27: the pick got a new row and a name prompt' `
+    -Mutate @{ 'Do-Resume' = @{
+        Find = 'Adopt-OrphanSession $sel.Guid $script:lastResumeGuid'; Replace = '$null = $sel.Guid' } } `
+    -Body {
+        # Do-PostExit's snapshot, trim and refresh steps are not under test;
+        # Save-ExitState is the part that registered the second row.
+        function Do-PostExit { param($g) Save-ExitState $g }
+        $script:describeAsked = $false
+        function Read-Host { param([string]$Prompt)
+            if ($Prompt -match 'Describe this session') { $script:describeAsked = $true; return '' }
+            '1' }
+        $projDir = Join-Path $sandbox.Root 'capeproj'
+        New-Item -ItemType Directory -Path $projDir -Force | Out-Null
+        $keyDir = Join-Path $sandbox.ClaudeProj (Get-ProjectKey $projDir)
+        New-Item -ItemType Directory -Path $keyDir -Force | Out-Null
+        $parent = '5e5e5e5e-5555-5555-5555-555555555555'; $fork = '6f6f6f6f-6666-6666-6666-666666666666'
+        Set-Content (Join-Path $keyDir "$parent.jsonl") '{"type":"user"}' -Encoding UTF8
+        Set-Content (Join-Path $keyDir "$fork.jsonl") '{"type":"user"}' -Encoding UTF8
+        (Get-Item (Join-Path $keyDir "$parent.jsonl")).LastWriteTime = (Get-Date).AddDays(-5)
+        Set-Content $sessionsFile "$parent|$projDir|Cape House|375220" -Encoding UTF8
+        $sessions = Get-Sessions
+        $env:CLAUDECM_STUB_PROJDIR = $keyDir; $env:CLAUDECM_STUB_GUID = 'none'
+        try { $null = (Do-Resume 1 $sessions 6>&1) }
+        finally { Remove-Item Env:CLAUDECM_STUB_PROJDIR, Env:CLAUDECM_STUB_GUID -ErrorAction SilentlyContinue; Set-Location $sandbox.Root }
+        $main = Get-Sessions; $arch = Get-ArchivedSessions
+        Assert-True (-not $script:describeAsked) 'the operator must not be asked to name a conversation he just picked for an existing project'
+        Assert-Equal 1 @($main).Count 'the project must still have exactly one row'
+        Assert-Equal $fork @($main)[0].Guid 'and that row must open the conversation he picked'
+        Assert-Equal 'Cape House' @($main)[0].Desc 'under the project''s own name'
+        Assert-True (@($arch | Where-Object { $_.Guid -eq $parent }).Count -eq 1) 'the conversation it replaced must be kept, under archived'
+    }
+
 Test-Case -Name 'a resume that did NOT fork changes nothing (spec 11.6.1)' `
     -Uses @('Get-ProjectKey','Parse-SessionLine','Get-Sessions','Get-ArchivedSessions',
             'Acquire-SessionsLock','Release-SessionsLock','Write-SessionsAtomic','Save-Sessions',

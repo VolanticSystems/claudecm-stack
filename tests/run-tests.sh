@@ -459,6 +459,27 @@ t_fork_followed_and_predecessor_filed() {
         "spec 11.6.1 step 4: the predecessor must be filed away or it becomes a spurious orphan"
 }
 
+t_adopt_orphan_repoints_and_archives() {
+    local old="1a1a1a1a-1111-1111-1111-111111111111" new="2b2b2b2b-2222-2222-2222-222222222222"
+    printf '%s|%s|Cape House|375220\n9f9f9f9f|C:/x|Other|5\n' "$old" "$HOME/adoptproj" > "$__cm_sessions_file"
+    __cm_adopt_orphan_session "$old" "$new" >/dev/null 2>&1
+    local main arch
+    main=$(__cm_get_sessions); arch=$(__cm_get_archived)
+    assert_eq "2" "$(printf '%s\n' "$main" | grep -c .)" "no row may be added: the project keeps exactly one row" || return 90
+    assert_true "$(printf '%s\n' "$main" | grep -qx "$new|$HOME/adoptproj|Cape House|" && echo 0 || echo 1)" \
+        "the project row must open the picked conversation, keep its name and directory, and reset tokens" || return 90
+    assert_true "$(printf '%s\n' "$arch" | grep -q "^$old|$HOME/adoptproj|Cape House (replaced " && echo 0 || echo 1)" \
+        "the replaced conversation must be kept, under archived"
+}
+
+t_adopt_orphan_leaves_registered_pick_alone() {
+    local a="3c3c3c3c-3333-3333-3333-333333333333" b="4d4d4d4d-4444-4444-4444-444444444444"
+    printf '%s|C:/p1|Here|1\n%s|C:/p2|Elsewhere|2\n' "$a" "$b" > "$__cm_sessions_file"
+    local before; before=$(cat "$__cm_sessions_file")
+    __cm_adopt_orphan_session "$a" "$b" >/dev/null 2>&1
+    assert_eq "$before" "$(cat "$__cm_sessions_file")" "a transcript with its own row is not an orphan: nothing may change"
+}
+
 t_plain_resume_changes_nothing() {
     _use_claude_stub || return 90
     local pd; pd=$(_mk_project plainproj)
@@ -757,6 +778,14 @@ test_case "do_trim swaps the GUID in sessions.txt and keeps the row" \
 test_case "post_exit writes sessions.txt before anything slow can kill the terminal" \
     "drop the durable write from __cm_do_post_exit, which is what the old ordering amounted to whenever the terminal died during the snapshot" \
     's|__cm_save_exit_state "\$guid"|:|' t_post_exit_writes_before_anything_slow
+
+test_case "adopt_orphan_session repoints the row and archives what it replaced (spec 14.3)" \
+    "skip archiving the replaced conversation, so it drops out of the list and becomes an orphan itself" \
+    's#__cm_save_archived "\${arch\[@\]}" "\$replaced"#: "$replaced"#' t_adopt_orphan_repoints_and_archives
+
+test_case "adopt_orphan_session leaves alone a pick that already has a row" \
+    "drop the already-registered check, so a transcript registered elsewhere is duplicated into this row" \
+    's@\[\[ "\$g" == "\$live" \]\] && return 0@:@' t_adopt_orphan_leaves_registered_pick_alone
 
 test_case "a forked resume follows the fork and files the predecessor (spec 11.6.1)" \
     "delete the mv that files the fork predecessor, leaving it to trip the orphan picker next launch" \

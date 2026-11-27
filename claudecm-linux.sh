@@ -275,6 +275,41 @@ __cm_save_archived() {
     (( have_lock )) && __cm_release_lock
 }
 
+# The operator picked an unregistered transcript in the orphan picker and it
+# resumed: it is now this project's conversation. Repoint the project's own row
+# to it (name and directory kept, token count reset) and move the conversation
+# it replaces to the archived section, still on disk and restorable from V.
+# Before 2026-11-27 the pick was registered as a SECOND row with a name prompt,
+# and the replaced conversation tripped the picker on every later launch.
+# Args: registered guid, live guid.
+__cm_adopt_orphan_session() {
+    local reg="$1" live="$2"
+    [[ -z "$reg" || -z "$live" || "$reg" == "$live" ]] && return 0
+    local main=() arch=() s g d desc t
+    mapfile -t main < <(__cm_get_sessions)
+    mapfile -t arch < <(__cm_get_archived)
+    # A transcript that already has a row anywhere is not an orphan; leave it.
+    for s in "${main[@]}" "${arch[@]}"; do
+        IFS='|' read -r g d desc t <<< "$s"
+        [[ "$g" == "$live" ]] && return 0
+    done
+    local out=() replaced="" name="" found=0
+    for s in "${main[@]}"; do
+        IFS='|' read -r g d desc t <<< "$s"
+        if (( found == 0 )) && [[ "$g" == "$reg" ]]; then
+            out+=("$live|$d|$desc|")
+            replaced="$reg|$d|$desc (replaced $(date +%Y-%m-%d))|$t"
+            name="$desc"; found=1
+        else
+            out+=("$s")
+        fi
+    done
+    (( found )) || return 0
+    __cm_save_sessions "${out[@]}"
+    __cm_save_archived "${arch[@]}" "$replaced"
+    __cm_say "$name now opens the conversation you picked; the one it replaced is under archived."
+}
+
 # Auto-backup sessions.txt, keep 20 most recent.
 __cm_auto_backup_sessions() {
     [[ -s "$__cm_sessions_file" ]] || return 0
@@ -1586,7 +1621,10 @@ __cm_do_resume() {
     if [[ "$__cm_scan_result_action" == "select" ]]; then
         local display_name="$__cm_machine_name - $sel_desc"
         __cm_invoke_resume_with_fork_detection "$__cm_scan_result_guid" "$sel_d" "$display_name"
-        (( __cm_resume_exit == 0 )) && __cm_do_post_exit "$__cm_resume_effective_guid"
+        if (( __cm_resume_exit == 0 )); then
+            __cm_adopt_orphan_session "$sel_g" "$__cm_resume_effective_guid"
+            __cm_do_post_exit "$__cm_resume_effective_guid"
+        fi
         cd "$orig"; return
     fi
     __cm_resolve_resume_or_recover "$sel_g" "$sel_d" "$sel_desc" "$sel_t"
@@ -1858,7 +1896,10 @@ claudecm() {
                 cd "$md"
                 local dn="$__cm_machine_name - $mdesc"
                 __cm_invoke_resume_with_fork_detection "$__cm_scan_result_guid" "$md" "$dn"
-                (( __cm_resume_exit == 0 )) && __cm_do_post_exit "$__cm_resume_effective_guid"
+                if (( __cm_resume_exit == 0 )); then
+                    __cm_adopt_orphan_session "$mg" "$__cm_resume_effective_guid"
+                    __cm_do_post_exit "$__cm_resume_effective_guid"
+                fi
                 [[ -n "$proj_dir" ]] && cd "$orig"
                 return
             fi

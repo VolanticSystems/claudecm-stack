@@ -1483,6 +1483,29 @@ IMPORTANT:
         return $null
     }
 
+    function Adopt-OrphanSession($registeredGuid, $liveGuid) {
+        # The operator picked an unregistered transcript in the orphan picker
+        # and it resumed. It is now this project's conversation: repoint the
+        # project's own row to it (name and directory kept, token count reset)
+        # and move the conversation it replaces to the archived section, where
+        # it stays on disk and restorable from V. Without this, Do-PostExit
+        # registered the pick as a SECOND row and asked for a name, and the
+        # replaced conversation tripped the picker on every later launch.
+        if (-not $registeredGuid -or -not $liveGuid -or $registeredGuid -eq $liveGuid) { return }
+        $archived = Get-ArchivedSessions
+        $sessions = Get-Sessions
+        # A transcript that already has a row anywhere is not an orphan; leave it.
+        if (@($sessions) + @($archived) | Where-Object { $_.Guid -eq $liveGuid }) { return }
+        $row = $sessions | Where-Object { $_.Guid -eq $registeredGuid } | Select-Object -First 1
+        if (-not $row) { return }
+        $replaced = [PSCustomObject]@{ Guid = $registeredGuid; Dir = $row.Dir
+            Desc = "$($row.Desc) (replaced $((Get-Date).ToString('yyyy-MM-dd')))"; Tokens = $row.Tokens }
+        foreach ($s in $sessions) { if ($s.Guid -eq $registeredGuid) { $s.Guid = $liveGuid; $s.Tokens = '' } }
+        Save-Sessions $sessions
+        Save-ArchivedSessions (@($archived) + @($replaced))
+        Write-Host "  $($row.Desc) now opens the conversation you picked; the one it replaced is under archived."
+    }
+
     function Invoke-ResumeWithForkDetection($originalGuid, $projectDir, $displayName) {
         # Claude Code can fork a resumed session to a new JSONL (version upgrades across resumes,
         # deferred-tool recovery, etc). When that happens, the live file's basename differs from
@@ -1595,7 +1618,10 @@ IMPORTANT:
         if ($scanResult -and $scanResult.Action -eq 'select') {
             $displayName = Get-SessionDisplayName $sel.Desc
             Invoke-ResumeWithForkDetection $scanResult.Guid $sel.Dir $displayName
-            if ($script:lastResumeExit -eq 0) { Do-PostExit $script:lastResumeGuid }
+            if ($script:lastResumeExit -eq 0) {
+                Adopt-OrphanSession $sel.Guid $script:lastResumeGuid
+                Do-PostExit $script:lastResumeGuid
+            }
             Set-Location $origDir
             return
         }
@@ -1900,7 +1926,10 @@ IMPORTANT:
                 Set-Location $match.Dir
                 $displayName = Get-SessionDisplayName $match.Desc
                 Invoke-ResumeWithForkDetection $scanResult.Guid $match.Dir $displayName
-                if ($script:lastResumeExit -eq 0) { Do-PostExit $script:lastResumeGuid }
+                if ($script:lastResumeExit -eq 0) {
+                    Adopt-OrphanSession $match.Guid $script:lastResumeGuid
+                    Do-PostExit $script:lastResumeGuid
+                }
                 if ($projDir) { Set-Location $origDir }
                 return
             }
