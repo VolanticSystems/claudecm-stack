@@ -635,6 +635,7 @@ Read these in order. Do not run builds, tests, or git commands yet. Do not modif
             $dateStr = $f.LastWriteTime.ToString("yyyy-MM-dd HH:mm")
             $sessMatch = $sessions | Where-Object { $_.Guid -eq $guid } | Select-Object -First 1
             $nameStr = "(orphan)"
+            if (Get-BackgroundOwner $guid) { $nameStr = "(orphan, running as a background session)" }
             if ($sessMatch) {
                 $nameStr = $sessMatch.Desc
                 if ($sessMatch.Dir -ne $scanDir) { $nameStr += " (wrong directory)" }
@@ -1462,6 +1463,26 @@ IMPORTANT:
         return $false
     }
 
+    function Get-BackgroundOwner($guid) {
+        # Claude Code's background sessions (claude --bg, or sending a session
+        # to the background from inside it) keep a live worker that owns the
+        # conversation, and `claude --resume` of that GUID fails until the
+        # worker is stopped (claude --help: "claude --resume works once it is
+        # stopped"). Every live session writes ~/.claude/sessions/<pid>.json;
+        # a background one says kind "bg". Returns @{Pid; Short} or $null.
+        $dir = "$env:USERPROFILE\.claude\sessions"
+        if (-not $guid -or -not (Test-Path $dir)) { return $null }
+        foreach ($f in Get-ChildItem $dir -Filter *.json -ErrorAction SilentlyContinue) {
+            $m = $null
+            try { $m = Get-Content $f.FullName -Raw -ErrorAction Stop | ConvertFrom-Json } catch { continue }
+            if (-not $m -or $m.sessionId -ne $guid -or $m.kind -ne 'bg') { continue }
+            if (-not (Get-Process -Id $m.pid -ErrorAction SilentlyContinue)) { continue }
+            $short = if ($m.jobId) { "$($m.jobId)" } else { $guid.Substring(0, 8) }
+            return @{ Pid = [int]$m.pid; Short = $short }
+        }
+        return $null
+    }
+
     function Invoke-ResumeWithForkDetection($originalGuid, $projectDir, $displayName) {
         # Claude Code can fork a resumed session to a new JSONL (version upgrades across resumes,
         # deferred-tool recovery, etc). When that happens, the live file's basename differs from
@@ -1474,6 +1495,31 @@ IMPORTANT:
         if (Test-Path $projDirClaude) {
             $beforeNewest = Get-ChildItem "$projDirClaude\*.jsonl" -ErrorAction SilentlyContinue |
                 Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        }
+        # A conversation still held by a live background session cannot be
+        # resumed here until that session stops. Say so plainly and offer to
+        # stop it; otherwise the launch fails and the clean-exit retry below
+        # names the wrong cause (Cape House, 2026-11-27).
+        $bgOwner = Get-BackgroundOwner $originalGuid
+        if ($bgOwner) {
+            Write-Host ""
+            Write-Host "  This conversation is running as a Claude Code background session (process $($bgOwner.Pid))."
+            Write-Host "  Claude will not open it here until that background session is stopped."
+            $stopAns = Read-Host "  Stop the background session (claude stop $($bgOwner.Short)) and resume it here? [Y/n]"
+            if ($stopAns -eq 'n' -or $stopAns -eq 'N') {
+                $script:lastResumeExit = 1
+                $script:lastResumeGuid = $originalGuid
+                return
+            }
+            & $claudeExe stop $bgOwner.Short
+            $stopDeadline = (Get-Date).AddSeconds(15)
+            while ((Get-BackgroundOwner $originalGuid) -and (Get-Date) -lt $stopDeadline) { Start-Sleep -Milliseconds 500 }
+            if (Get-BackgroundOwner $originalGuid) {
+                Write-Host "  The background session is still running, so it was not resumed here."
+                $script:lastResumeExit = 1
+                $script:lastResumeGuid = $originalGuid
+                return
+            }
         }
         Write-Host ""
         Write-Host ""

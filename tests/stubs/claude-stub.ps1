@@ -59,6 +59,14 @@ if ($env:CLAUDECM_STUB_ARGV) {
     } catch { }
 }
 
+# `claude stop <id>` stops a background session. CLAUDECM_STUB_STOP_PID names
+# the stand-in worker process to end, so a test can prove ClaudeCM stopped the
+# background owner before it tried to resume.
+if ($args.Count -ge 1 -and $args[0] -eq 'stop') {
+    if ($env:CLAUDECM_STUB_STOP_PID) { Stop-Process -Id ([int]$env:CLAUDECM_STUB_STOP_PID) -Force -ErrorAction SilentlyContinue }
+    exit 0
+}
+
 # Headless mode first: it returns, so nothing below it can run.
 if ($env:CLAUDECM_STUB_PJSON -or $env:CLAUDECM_STUB_PEMPTY) {
     # Drain stdin. The caller pipes the meta-prompt in, and leaving it unread

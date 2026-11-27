@@ -564,7 +564,7 @@ Test-Case -Name 'Sync-SessionIndex names a registered session from sessions.txt 
 
 Test-Case -Name 'Do-OrphanScan stays silent when every transcript is accounted for' `
     -Uses @('Get-ProjectKey','Parse-SessionLine','Get-Sessions','Get-ArchivedSessions',
-            'Sync-SessionIndex','Do-OrphanScan') `
+            'Sync-SessionIndex','Get-BackgroundOwner','Do-OrphanScan') `
     -Sabotage 'break the directory comparison so a correctly-registered transcript always looks like it belongs elsewhere' `
     -Mutate @{ 'Do-OrphanScan' = @{
         Find    = 'if ("$($sessMatch.Dir)".TrimEnd(''\'',''/'') -ne "$scanDir".TrimEnd(''\'',''/'')) { $hasProblems = $true; break }'
@@ -591,7 +591,7 @@ Test-Case -Name 'Do-OrphanScan stays silent when every transcript is accounted f
 
 Test-Case -Name 'Do-OrphanScan quarantines to the quarantine root, not the trim backup (spec 3.1)' `
     -Uses @('Get-ProjectKey','Parse-SessionLine','Get-Sessions','Get-ArchivedSessions',
-            'Sync-SessionIndex','Do-OrphanScan') `
+            'Sync-SessionIndex','Get-BackgroundOwner','Do-OrphanScan') `
     -Sabotage 'send the quarantined transcript to $backupDir, the trim/settings directory, instead of the quarantine root' `
     -Mutate @{ 'Do-OrphanScan' = @{
         Find = '$destSubdir = Join-Path $quarantineRoot (Split-Path $scanDir -Leaf)'; Replace = '$destSubdir = Join-Path $backupDir (Split-Path $scanDir -Leaf)' } } `
@@ -619,7 +619,7 @@ Test-Case -Name 'Do-OrphanScan quarantines to the quarantine root, not the trim 
 
 Test-Case -Name 'Do-OrphanScan refuses to quarantine the registered session' `
     -Uses @('Get-ProjectKey','Parse-SessionLine','Get-Sessions','Get-ArchivedSessions',
-            'Sync-SessionIndex','Do-OrphanScan') `
+            'Sync-SessionIndex','Get-BackgroundOwner','Do-OrphanScan') `
     -Sabotage 'remove the guard that refuses to quarantine the registered session' `
     -Mutate @{ 'Do-OrphanScan' = @{
         Find = 'if ($guid -eq $registeredGuid) {'; Replace = 'if ($false) {' } } `
@@ -648,7 +648,7 @@ Test-Case -Name 'Do-OrphanScan refuses to quarantine the registered session' `
 Test-Case -Name 'a forked resume follows the fork and files the predecessor (spec 11.6.1)' `
     -Uses @('Get-ProjectKey','Parse-SessionLine','Get-Sessions','Get-ArchivedSessions',
             'Acquire-SessionsLock','Release-SessionsLock','Write-SessionsAtomic','Save-Sessions',
-            'Sync-SessionIndex','Test-CleanExitTail','Get-PermissionArgs','Invoke-ResumeWithForkDetection') `
+            'Sync-SessionIndex','Test-CleanExitTail','Get-BackgroundOwner','Get-PermissionArgs','Invoke-ResumeWithForkDetection') `
     -Sabotage 'delete the Move-Item that files the fork predecessor, leaving it on disk to trip the orphan picker on the next launch' `
     -Mutate @{ 'Invoke-ResumeWithForkDetection' = @{
         Find    = 'Move-Item $predFile (Join-Path $destSubdir "$originalGuid.jsonl") -Force'
@@ -679,10 +679,108 @@ Test-Case -Name 'a forked resume follows the fork and files the predecessor (spe
             'spec 11.6.1 step 4: the predecessor must be filed away, or it becomes a spurious orphan next launch'
     }
 
+# -----------------------------------------------------------------------------
+# Background sessions (spec 11.6.1 step 0). A conversation held by a live
+# Claude Code background worker cannot be resumed until the worker stops.
+# Cape House, 2026-11-27: the resume failed, ClaudeCM blamed the clean-exit
+# quirk, retried with "please continue", failed again and gave up silently.
+# -----------------------------------------------------------------------------
+
+function New-BgManifest($root, $procId, $guid, $kind) {
+    $d = Join-Path $root '.claude\sessions'
+    New-Item -ItemType Directory -Path $d -Force | Out-Null
+    @{ pid = $procId; sessionId = $guid; kind = $kind; jobId = $guid.Substring(0, 8) } |
+        ConvertTo-Json -Compress | Set-Content (Join-Path $d "$procId.json") -Encoding UTF8
+}
+
+Test-Case -Name 'Get-BackgroundOwner finds a live background session and nothing else' `
+    -Uses @('Get-BackgroundOwner') `
+    -Sabotage 'drop the kind check, so an ordinary interactive session is reported as a background owner' `
+    -Mutate @{ 'Get-BackgroundOwner' = @{
+        Find = 'if (-not $m -or $m.sessionId -ne $guid -or $m.kind -ne ''bg'') { continue }'
+        Replace = 'if (-not $m -or $m.sessionId -ne $guid) { continue }' } } `
+    -Body {
+        $bg  = 'abababab-1111-1111-1111-111111111111'
+        $ia  = 'cdcdcdcd-2222-2222-2222-222222222222'
+        $dead = 'efefefef-3333-3333-3333-333333333333'
+        New-BgManifest $sandbox.Root $PID $bg 'bg'
+        New-BgManifest $sandbox.Root ($PID + 1) $ia 'interactive'
+        # A pid that cannot be running: the manifest of a worker that died.
+        $d = Join-Path $sandbox.Root '.claude\sessions'
+        @{ pid = 999999; sessionId = $dead; kind = 'bg' } | ConvertTo-Json -Compress | Set-Content (Join-Path $d '999999.json') -Encoding UTF8
+        # Same pid as the interactive manifest file name aside, point it at
+        # this live process so only the kind can exclude it.
+        @{ pid = $PID; sessionId = $ia; kind = 'interactive' } | ConvertTo-Json -Compress | Set-Content (Join-Path $d "$($PID + 1).json") -Encoding UTF8
+
+        $o = Get-BackgroundOwner $bg
+        Assert-True ($null -ne $o -and $o.Pid -eq $PID) 'a live background session holding the GUID must be found'
+        Assert-Equal 'abababab' $o.Short 'the id handed to claude stop is the job id'
+        Assert-True ($null -eq (Get-BackgroundOwner $ia)) 'an interactive session is not a background owner'
+        Assert-True ($null -eq (Get-BackgroundOwner $dead)) 'a background worker that has died owns nothing'
+    }
+
+Test-Case -Name 'a resume held by a background session stops it first, then resumes (spec 11.6.1)' `
+    -Uses @('Get-ProjectKey','Parse-SessionLine','Get-Sessions','Get-ArchivedSessions',
+            'Acquire-SessionsLock','Release-SessionsLock','Write-SessionsAtomic','Save-Sessions',
+            'Sync-SessionIndex','Test-CleanExitTail','Get-BackgroundOwner','Get-PermissionArgs','Invoke-ResumeWithForkDetection') `
+    -Sabotage 'skip the claude stop call, so the background worker still holds the conversation when the resume is attempted' `
+    -Mutate @{ 'Invoke-ResumeWithForkDetection' = @{
+        Find = '& $claudeExe stop $bgOwner.Short'; Replace = '$null = $bgOwner.Short' } } `
+    -Body {
+        function Read-Host { param([string]$Prompt) $script:asked = $Prompt; '' }
+        $projDir = Join-Path $sandbox.Root 'bgproj'
+        New-Item -ItemType Directory -Path $projDir -Force | Out-Null
+        $keyDir = Join-Path $sandbox.ClaudeProj (Get-ProjectKey $projDir)
+        New-Item -ItemType Directory -Path $keyDir -Force | Out-Null
+        $g = '0b0b0b0b-4444-4444-4444-444444444444'
+        Set-Content (Join-Path $keyDir "$g.jsonl") '{"type":"user"}' -Encoding UTF8
+        Set-Content $sessionsFile "$g|$projDir|Held Session|900" -Encoding UTF8
+        # A real process stands in for the background worker.
+        $worker = Start-Process pwsh -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 120' -WindowStyle Hidden -PassThru
+        try {
+            New-BgManifest $sandbox.Root $worker.Id $g 'bg'
+            $argv = Join-Path $sandbox.Root 'argv.txt'
+            $env:CLAUDECM_STUB_ARGV = $argv; $env:CLAUDECM_STUB_STOP_PID = "$($worker.Id)"
+            $env:CLAUDECM_STUB_PROJDIR = $keyDir; $env:CLAUDECM_STUB_GUID = 'none'
+            try { Invoke-ResumeWithForkDetection $g $projDir 'machine - Held Session' }
+            finally { Remove-Item Env:CLAUDECM_STUB_ARGV, Env:CLAUDECM_STUB_STOP_PID, Env:CLAUDECM_STUB_PROJDIR, Env:CLAUDECM_STUB_GUID -ErrorAction SilentlyContinue }
+            Assert-True ($script:asked -match 'Stop the background session') 'the operator must be told it is a background session, and asked'
+            Assert-True (Test-Path $argv) 'claude must have been called at all: first to stop the owner, then to resume'
+            $calls = (Get-Content $argv -Raw) -split '--- end of launch ---' | Where-Object { $_.Trim() }
+            Assert-True (@($calls | Where-Object { $_ -match '(?m)^--resume\r?$' }).Count -eq 1) 'the resume must be launched once the owner is gone; with the owner still running it was refused'
+            Assert-True ($calls[0] -match '(?m)^stop\r?$') 'the first call must be claude stop'
+            Assert-True (@($calls | Where-Object { $_ -match '(?m)^--resume\r?$' }).Count -eq 1) 'and the resume must then actually be launched, once'
+            Assert-Equal 0 $script:lastResumeExit 'the resume succeeded once the owner had stopped'
+        } finally { Stop-Process -Id $worker.Id -Force -ErrorAction SilentlyContinue }
+    }
+
+Test-Case -Name 'declining to stop a background session launches nothing' `
+    -Uses @('Get-ProjectKey','Parse-SessionLine','Get-Sessions','Get-ArchivedSessions',
+            'Sync-SessionIndex','Test-CleanExitTail','Get-BackgroundOwner','Get-PermissionArgs','Invoke-ResumeWithForkDetection') `
+    -Sabotage 'ignore the answer, so a No still stops the background session and resumes' `
+    -Mutate @{ 'Invoke-ResumeWithForkDetection' = @{
+        Find = 'if ($stopAns -eq ''n'' -or $stopAns -eq ''N'') {'; Replace = 'if ($false) {' } } `
+    -Body {
+        function Read-Host { param([string]$Prompt) 'n' }
+        $projDir = Join-Path $sandbox.Root 'bgkeep'
+        New-Item -ItemType Directory -Path $projDir -Force | Out-Null
+        $keyDir = Join-Path $sandbox.ClaudeProj (Get-ProjectKey $projDir)
+        New-Item -ItemType Directory -Path $keyDir -Force | Out-Null
+        $g = '0c0c0c0c-5555-5555-5555-555555555555'
+        Set-Content (Join-Path $keyDir "$g.jsonl") '{"type":"user"}' -Encoding UTF8
+        New-BgManifest $sandbox.Root $PID $g 'bg'
+        $argv = Join-Path $sandbox.Root 'argv-keep.txt'
+        $env:CLAUDECM_STUB_ARGV = $argv; $env:CLAUDECM_STUB_PROJDIR = $keyDir; $env:CLAUDECM_STUB_GUID = 'none'
+        try { Invoke-ResumeWithForkDetection $g $projDir 'machine - Keep Running' }
+        finally { Remove-Item Env:CLAUDECM_STUB_ARGV, Env:CLAUDECM_STUB_PROJDIR, Env:CLAUDECM_STUB_GUID -ErrorAction SilentlyContinue }
+        Assert-True (-not (Test-Path $argv)) 'a No must leave the background session alone and launch nothing'
+        Assert-Equal 1 $script:lastResumeExit 'and the caller must be told nothing was resumed'
+    }
+
 Test-Case -Name 'a resume that did NOT fork changes nothing (spec 11.6.1)' `
     -Uses @('Get-ProjectKey','Parse-SessionLine','Get-Sessions','Get-ArchivedSessions',
             'Acquire-SessionsLock','Release-SessionsLock','Write-SessionsAtomic','Save-Sessions',
-            'Sync-SessionIndex','Test-CleanExitTail','Get-PermissionArgs','Invoke-ResumeWithForkDetection') `
+            'Sync-SessionIndex','Test-CleanExitTail','Get-BackgroundOwner','Get-PermissionArgs','Invoke-ResumeWithForkDetection') `
     -Sabotage 'treat the newest transcript as a fork unconditionally, so an ordinary resume files away the very session the user is using' `
     -Mutate @{ 'Invoke-ResumeWithForkDetection' = @{
         Find    = 'if ($newest -and $newest.BaseName -ne $originalGuid -and (-not $beforeNewest -or $newest.BaseName -ne $beforeNewest.BaseName)) {'
@@ -1920,7 +2018,7 @@ function Use-Answers {
 }
 
 Test-Case -Name 'Show-List numbers sessions from 1' `
-    -Uses @('Get-ProjectKey','Format-Tokens','Format-Size','Format-DateShort','Parse-SessionLine','Get-Sessions','Get-ArchivedSessions','Acquire-SessionsLock','Release-SessionsLock','Write-SessionsAtomic','Save-Sessions','Save-ArchivedSessions','Sync-SessionIndex','Get-SessionInfo','Get-SessionDisplayName','Move-SessionToTop','Do-DeleteSession','Do-OrphanScan','Resolve-ResumeOrRecover','Build-RecoveryMetaPrompt','Do-ViewArchived','Do-Resume','Show-List') `
+    -Uses @('Get-ProjectKey','Format-Tokens','Format-Size','Format-DateShort','Parse-SessionLine','Get-Sessions','Get-ArchivedSessions','Acquire-SessionsLock','Release-SessionsLock','Write-SessionsAtomic','Save-Sessions','Save-ArchivedSessions','Sync-SessionIndex','Get-SessionInfo','Get-SessionDisplayName','Move-SessionToTop','Do-DeleteSession','Get-BackgroundOwner','Do-OrphanScan','Resolve-ResumeOrRecover','Build-RecoveryMetaPrompt','Do-ViewArchived','Do-Resume','Show-List') `
     -Sabotage 'number the list from 0, so every number the user is shown is one off from the number the code accepts' `
     -Mutate @{ 'Show-List' = @{
         Find = '$num = "$($i+1).".PadRight($numWidth + 2)'; Replace = '$num = "$($i).".PadRight($numWidth + 2)' } } `
@@ -1942,7 +2040,7 @@ Test-Case -Name 'Show-List numbers sessions from 1' `
     }
 
 Test-Case -Name 'Do-Resume rejects a pick of 0 instead of resuming the last session' `
-    -Uses @('Get-ProjectKey','Format-Tokens','Format-Size','Format-DateShort','Parse-SessionLine','Get-Sessions','Get-ArchivedSessions','Acquire-SessionsLock','Release-SessionsLock','Write-SessionsAtomic','Save-Sessions','Save-ArchivedSessions','Sync-SessionIndex','Get-SessionInfo','Get-SessionDisplayName','Move-SessionToTop','Do-DeleteSession','Do-OrphanScan','Resolve-ResumeOrRecover','Build-RecoveryMetaPrompt','Do-ViewArchived','Do-Resume','Show-List') `
+    -Uses @('Get-ProjectKey','Format-Tokens','Format-Size','Format-DateShort','Parse-SessionLine','Get-Sessions','Get-ArchivedSessions','Acquire-SessionsLock','Release-SessionsLock','Write-SessionsAtomic','Save-Sessions','Save-ArchivedSessions','Sync-SessionIndex','Get-SessionInfo','Get-SessionDisplayName','Move-SessionToTop','Do-DeleteSession','Get-BackgroundOwner','Do-OrphanScan','Resolve-ResumeOrRecover','Build-RecoveryMetaPrompt','Do-ViewArchived','Do-Resume','Show-List') `
     -Sabotage 'weaken the lower bound to allow 0, which in PowerShell indexes $sessions[-1] and silently resumes the LAST session instead' `
     -Mutate @{ 'Do-Resume' = @{
         Find = 'if ($pick -lt 1 -or $pick -gt $sessions.Count) {'; Replace = 'if ($pick -lt 0 -or $pick -gt $sessions.Count) {' } } `
@@ -1983,7 +2081,7 @@ Test-Case -Name 'Do-Resume rejects a pick of 0 instead of resuming the last sess
     }
 
 Test-Case -Name 'a permanent delete needs the word delete, not any confirmation' `
-    -Uses @('Get-ProjectKey','Format-Tokens','Format-Size','Format-DateShort','Parse-SessionLine','Get-Sessions','Get-ArchivedSessions','Acquire-SessionsLock','Release-SessionsLock','Write-SessionsAtomic','Save-Sessions','Save-ArchivedSessions','Sync-SessionIndex','Get-SessionInfo','Get-SessionDisplayName','Move-SessionToTop','Do-DeleteSession','Do-OrphanScan','Resolve-ResumeOrRecover','Build-RecoveryMetaPrompt','Do-ViewArchived','Do-Resume','Show-List') `
+    -Uses @('Get-ProjectKey','Format-Tokens','Format-Size','Format-DateShort','Parse-SessionLine','Get-Sessions','Get-ArchivedSessions','Acquire-SessionsLock','Release-SessionsLock','Write-SessionsAtomic','Save-Sessions','Save-ArchivedSessions','Sync-SessionIndex','Get-SessionInfo','Get-SessionDisplayName','Move-SessionToTop','Do-DeleteSession','Get-BackgroundOwner','Do-OrphanScan','Resolve-ResumeOrRecover','Build-RecoveryMetaPrompt','Do-ViewArchived','Do-Resume','Show-List') `
     -Sabotage 'accept any answer as confirmation, so an absent-minded y destroys a conversation permanently' `
     -Mutate @{ 'Do-ViewArchived' = @{
         Find = "if (`$confirm -match '^delete`$') {"; Replace = 'if ($true) {' } } `
@@ -2017,7 +2115,7 @@ Test-Case -Name 'a permanent delete needs the word delete, not any confirmation'
     }
 
 Test-Case -Name 'unarchiving moves a session across, it does not copy it' `
-    -Uses @('Get-ProjectKey','Format-Tokens','Format-Size','Format-DateShort','Parse-SessionLine','Get-Sessions','Get-ArchivedSessions','Acquire-SessionsLock','Release-SessionsLock','Write-SessionsAtomic','Save-Sessions','Save-ArchivedSessions','Sync-SessionIndex','Get-SessionInfo','Get-SessionDisplayName','Move-SessionToTop','Do-DeleteSession','Do-OrphanScan','Resolve-ResumeOrRecover','Build-RecoveryMetaPrompt','Do-ViewArchived','Do-Resume','Show-List') `
+    -Uses @('Get-ProjectKey','Format-Tokens','Format-Size','Format-DateShort','Parse-SessionLine','Get-Sessions','Get-ArchivedSessions','Acquire-SessionsLock','Release-SessionsLock','Write-SessionsAtomic','Save-Sessions','Save-ArchivedSessions','Sync-SessionIndex','Get-SessionInfo','Get-SessionDisplayName','Move-SessionToTop','Do-DeleteSession','Get-BackgroundOwner','Do-OrphanScan','Resolve-ResumeOrRecover','Build-RecoveryMetaPrompt','Do-ViewArchived','Do-Resume','Show-List') `
     -Sabotage 'leave the entry in the archive after adding it to the live list, so one session exists twice under two numbers' `
     -Mutate @{ 'Do-ViewArchived' = @{
         Find = '$archived = @($archived | Where-Object { $_ -ne $entry })'; Replace = '$archived = @($archived)' } } `
